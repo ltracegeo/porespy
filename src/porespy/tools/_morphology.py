@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.ndimage import generate_binary_structure
 from skimage.morphology import footprint_rectangle
 
 from ._utils import get_edt, get_edt_cpu
@@ -44,9 +45,11 @@ def square(w):
 
 
 def get_strel():
-    se = {2: {'min': disk(1),
+    # disk(1) and ball(1) are the faces-only connectivity structures. Built directly, because computing them with edt
+    # JIT-compiles it, which took seconds on every import of porespy (several modules call this at import).
+    se = {2: {'min': generate_binary_structure(2, 1),
               'max': square(3)},
-          3: {'min': ball(1),
+          3: {'min': generate_binary_structure(3, 1),
               'max': cube(3)}}
     return se
 
