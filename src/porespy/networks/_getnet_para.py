@@ -225,7 +225,14 @@ def regions_to_network_parallel(
         if force_cpu:
             dt += jit_edt_cpu(phases == i, scale=voxel_size, closed_border=True)
         else:
-            dt += edt(phases == i, scale=voxel_size, closed_border=True)
+            try:
+                dt += edt(phases == i, scale=voxel_size, closed_border=True)
+            except Exception as error:
+                # The GPU transform with closed_border fails to compile on some numba versions (pyedt 0.1.5 with
+                # numba 0.67): use the CPU one
+                print(f"GPU distance transform failed, using the CPU one: {error}")  # stderr would fail the CLI
+                force_cpu = True
+                dt += jit_edt_cpu(phases == i, scale=voxel_size, closed_border=True)
 
     # Get 'slices' into im for each pore region
     slices = spim.find_objects(im)
