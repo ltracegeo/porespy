@@ -44,7 +44,13 @@ tqdm = get_tqdm()
 logger = logging.getLogger(__name__)
 
 
-def snow_partitioning(im, dt=None, r_max=4, sigma=0.4, peaks=None):
+def snow_partitioning(
+    im: np.ndarray,
+    dt: np.ndarray | None = None,
+    r_max: int = 4,
+    sigma: float = 0.4,
+    peaks: np.ndarray | None = None,
+) -> Results:
     r"""
     Partition the void space into pore regions using a marker-based
     watershed algorithm
@@ -141,10 +147,13 @@ def snow_partitioning(im, dt=None, r_max=4, sigma=0.4, peaks=None):
         if debug:
             logger.debug(f"Peaks after trimming saddle points: {spim.label(peaks)[1]}")
         if len(peaks) > 0:
-            peaks = trim_nearby_peaks(peaks=peaks, dt=dt)
+            # Same as trim_nearby_peaks followed by spim.label(ps_rect(3)),
+            # but working on the peak voxels instead of the whole image
+            coords, labels = _global_markers(np.argwhere(peaks), dt, dt.shape)
+            peaks = np.zeros(dt.shape, dtype=np.int32)
+            peaks[tuple(coords.T)] = labels
             if debug:
-                logger.debug(f"Peaks after trimming nearby points: {spim.label(peaks)[1]}")
-            peaks, N = spim.label(peaks > 0, structure=ps_rect(3, dt.ndim))
+                logger.debug(f"Peaks after trimming nearby points: {int(peaks.max())}")
             regions, peaks = _masked_watershed(dt=dt, markers=peaks, mask=im)
         else:
             regions, peaks = _masked_watershed(dt=dt, markers=None, mask=im)
@@ -159,7 +168,9 @@ def snow_partitioning(im, dt=None, r_max=4, sigma=0.4, peaks=None):
     return tup
 
 
-def _masked_watershed(dt, markers, mask):
+def _masked_watershed(
+    dt: np.ndarray, markers: np.ndarray | None, mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     r"""
     Marker-based watershed of ``-dt`` restricted to ``mask``.
 
@@ -199,7 +210,7 @@ def _masked_watershed(dt, markers, mask):
         markers = np.zeros(mask.shape, dtype=np.int32)
         regions = np.zeros(mask.shape, dtype=np.int32)
     else:
-        regions = watershed(image=-dt, markers=markers, mask=mask)
+        regions = _flood_watershed(dt=dt, markers=markers, mask=mask)
     # Watershed only outputs marker labels, so regions.max() <= markers.max()
     offset = int(markers.max())
     new_markers = _label_unmarked(_as_3d(regions), _as_3d(mask), _as_3d(dt), offset)
@@ -207,6 +218,230 @@ def _masked_watershed(dt, markers, mask):
         markers[np.unravel_index(new_markers, markers.shape)] = np.arange(
             offset + 1, offset + 1 + len(new_markers))
     return regions, markers
+
+
+def _flood_watershed(dt: np.ndarray, markers: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    r"""
+    Marker-based watershed of ``-dt`` restricted to ``mask``, with face
+    connectivity: ``skimage.segmentation.watershed(-dt, markers, mask=mask)``,
+    several times faster on large images.
+
+    As in scikit-image, voxels are flooded in order of priority: ``-dt``,
+    raised to the priority of the voxel they were reached from, with ties
+    broken by the order in which they were reached. Since priorities never
+    decrease, the binary heap of scikit-image is replaced by a FIFO queue per
+    distinct value of ``dt``. The flooding is bound by memory accesses, so the
+    mask, label and priority of each voxel are packed in a single array.
+
+    The result is the same as scikit-image's, except for the order in which
+    marker voxels of equal priority start flooding: raster order here, the
+    arbitrary order of the binary heap in scikit-image. It decides ties
+    between basins of equal height, changing a handful of voxels per million.
+
+    Parameters
+    ----------
+    dt : ndarray
+        The distance transform of the pore space.
+    markers : ndarray
+        Labeled markers (nonnegative integers). Markers outside ``mask`` are
+        ignored.
+    mask : ndarray
+        Image of the voxels to flood, nonzero in the pore space.
+
+    Returns
+    -------
+    regions : ndarray
+        Labeled regions, with the dtype of ``markers``. Voxels of ``mask``
+        that cannot be reached from a marker are left at ``0``.
+    """
+    markers = np.asarray(markers)
+    if markers.dtype == bool:
+        markers = markers.astype(np.int32)
+    if markers.size > 0 and (markers.min() < 0 or markers.max() > np.iinfo(np.int32).max):
+        # Labels must fit the packed int32 voxel state
+        return watershed(image=-dt, markers=markers, mask=mask)
+    if dt.dtype not in (np.float32, np.float64):
+        dt = dt.astype(np.float64)
+    dt3 = np.ascontiguousarray(_as_3d(dt))
+    bits = dt3.view(np.uint32 if dt3.dtype == np.float32 else np.uint64)
+    mask3 = np.ascontiguousarray(_as_3d(np.asarray(mask, dtype=bool)))
+    state, seeds, seed_levels, n_levels = _nb_flood_state(
+        dt3, bits, np.ascontiguousarray(_as_3d(markers)), mask3)
+    # Indices of the per voxel queue links, int32 when they fit to save memory
+    index_dtype = np.int32 if state.size < np.iinfo(np.int32).max else np.int64
+    _nb_flood(state, seeds, seed_levels, n_levels, np.empty(0, dtype=index_dtype))
+    np.maximum(state, 0, out=state)  # Unreached voxels still hold their priority
+    return state.reshape(dt.shape).astype(markers.dtype, copy=False)
+
+
+@nb.njit(cache=True, nogil=True)
+def _nb_flood_state(
+    dt: np.ndarray, bits: np.ndarray, markers: np.ndarray, mask: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    r"""
+    Voxel state for ``_nb_flood``: the marker label for labeled voxels of
+    ``mask``, ``-1 - level`` for unlabeled ones and ``0`` outside ``mask``.
+    ``level`` ranks the distinct values of ``dt`` in ``mask`` from the
+    largest (``0``). ``bits`` is ``dt`` viewed as unsigned integers, used to
+    find the distinct values in a hash table.
+
+    Returns the state, the raster indices of the labeled voxels (the seeds)
+    with their levels, and the number of levels.
+    """
+    total = dt.size
+    d = dt.ravel()
+    b = bits.ravel()
+    mk = markers.ravel()
+    m = mask.ravel()
+    # Open addressing hash table of the bit patterns of the distinct values
+    size = 1024
+    keys = np.empty(size, dtype=b.dtype)
+    used = np.zeros(size, dtype=np.bool_)
+    first = np.empty(size, dtype=np.int64)  # A voxel with the value
+    n_keys = 0
+    for idx in range(total):
+        if not m[idx]:
+            continue
+        # 0.0 and -0.0 are the same value
+        key = b[idx] if d[idx] != 0 else b[idx] * 0
+        h = (np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
+        slot = np.int64(h) & (size - 1)
+        while used[slot] and keys[slot] != key:
+            slot = (slot + 1) & (size - 1)
+        if used[slot]:
+            continue
+        used[slot] = True
+        keys[slot] = key
+        first[slot] = idx
+        n_keys += 1
+        if 2 * n_keys > size:
+            old_keys, old_used, old_first = keys, used, first
+            size *= 2
+            keys = np.empty(size, dtype=b.dtype)
+            used = np.zeros(size, dtype=np.bool_)
+            first = np.empty(size, dtype=np.int64)
+            for s in range(old_keys.shape[0]):
+                if not old_used[s]:
+                    continue
+                h = (np.uint64(old_keys[s]) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
+                slot = np.int64(h) & (size - 1)
+                while used[slot]:
+                    slot = (slot + 1) & (size - 1)
+                used[slot] = True
+                keys[slot] = old_keys[s]
+                first[slot] = old_first[s]
+    # Rank the distinct values, largest first (the lowest -dt floods first)
+    slots = np.flatnonzero(used)
+    values = np.empty(n_keys, dtype=np.float64)
+    for i in range(n_keys):
+        values[i] = d[first[slots[i]]]
+    order = np.argsort(-values)
+    level_of_slot = np.empty(size, dtype=np.int64)
+    for rank in range(n_keys):
+        level_of_slot[slots[order[rank]]] = rank
+
+    state = np.zeros(dt.shape, dtype=np.int32)
+    st = state.ravel()
+    n_seeds = 0
+    for idx in range(total):
+        if m[idx] and mk[idx] != 0:
+            n_seeds += 1
+    seeds = np.empty(n_seeds, dtype=np.int64)
+    seed_levels = np.empty(n_seeds, dtype=np.int64)
+    n_seeds = 0
+    for idx in range(total):
+        if not m[idx]:
+            continue
+        key = b[idx] if d[idx] != 0 else b[idx] * 0
+        h = (np.uint64(key) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
+        slot = np.int64(h) & (size - 1)
+        while keys[slot] != key:
+            slot = (slot + 1) & (size - 1)
+        level = level_of_slot[slot]
+        if mk[idx] != 0:
+            st[idx] = mk[idx]
+            seeds[n_seeds] = idx
+            seed_levels[n_seeds] = level
+            n_seeds += 1
+        else:
+            st[idx] = -1 - level
+    return state, seeds, seed_levels, n_keys
+
+
+@nb.njit(cache=True, nogil=True)
+def _nb_flood(
+    state: np.ndarray, seeds: np.ndarray, seed_levels: np.ndarray, n_levels: int, index_type: np.ndarray
+) -> None:
+    r"""
+    Floods ``state`` (see ``_nb_flood_state``) in place from the ``seeds``,
+    with face connectivity, one FIFO queue per level. A voxel reached from a
+    voxel of level ``b`` is queued at ``max(b, its level)`` and labeled when
+    queued, as in scikit-image. The queues are linked lists threaded through
+    a per voxel array of type ``index_type.dtype``.
+    """
+    nz, ny, nx = state.shape
+    syz = ny * nx
+    st = state.ravel()
+    link = np.empty(st.size, dtype=index_type.dtype)
+    head = np.full(max(n_levels, 1), -1, dtype=index_type.dtype)
+    tail = np.full(max(n_levels, 1), -1, dtype=index_type.dtype)
+    for s in range(seeds.shape[0]):
+        idx = seeds[s]
+        level = seed_levels[s]
+        if head[level] == -1:
+            head[level] = idx
+        else:
+            link[tail[level]] = idx
+        tail[level] = idx
+        link[idx] = -1
+    for level in range(n_levels):
+        while head[level] != -1:
+            idx = head[level]
+            head[level] = link[idx]
+            label = st[idx]
+            ci = idx // syz
+            rem = idx - ci * syz
+            cj = rem // nx
+            ck = rem - cj * nx
+            # Same neighbour order as scikit-image: -z, -y, -x, +x, +y, +z
+            for d in range(6):
+                if d == 0:
+                    if ci == 0:
+                        continue
+                    q = idx - syz
+                elif d == 1:
+                    if cj == 0:
+                        continue
+                    q = idx - nx
+                elif d == 2:
+                    if ck == 0:
+                        continue
+                    q = idx - 1
+                elif d == 3:
+                    if ck == nx - 1:
+                        continue
+                    q = idx + 1
+                elif d == 4:
+                    if cj == ny - 1:
+                        continue
+                    q = idx + nx
+                else:
+                    if ci == nz - 1:
+                        continue
+                    q = idx + syz
+                sq = st[q]
+                if sq >= 0:  # Outside the mask or already labeled
+                    continue
+                st[q] = label
+                target = -1 - sq
+                if target < level:
+                    target = level
+                link[q] = -1
+                if head[target] == -1:
+                    head[target] = q
+                else:
+                    link[tail[target]] = q
+                tail[target] = q
 
 
 @nb.njit(cache=True, nogil=True)
@@ -1288,14 +1523,20 @@ def _task_trim_saddle(src, coords, comp_local, n_comp, maxiter):
     return _nb_trim_saddle(_as_3d(dt), crd, ptr, int(maxiter))
 
 
-def _task_watershed(src, win, core_in_win, marker_coords, marker_labels):
+def _task_watershed(
+    src: str | np.ndarray,
+    win: tuple[slice, ...],
+    core_in_win: tuple[slice, ...],
+    marker_coords: np.ndarray,
+    marker_labels: np.ndarray,
+) -> np.ndarray:
     dt = np.asarray(_open_dt(src)[win])
     if len(marker_labels) == 0:
         # Unmarked pore voxels are labelled globally afterwards
         return np.zeros(dt[core_in_win].shape, dtype=np.int32)
     markers = np.zeros(dt.shape, dtype=np.int32)
     markers[tuple(marker_coords.T)] = marker_labels
-    regions = watershed(image=-dt, markers=markers, mask=dt > 0)
+    regions = _flood_watershed(dt=dt, markers=markers, mask=dt > 0)
     return regions[core_in_win].astype(np.int32)
 
 

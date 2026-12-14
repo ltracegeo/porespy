@@ -434,6 +434,48 @@ class Snow2Test:
             np.testing.assert_array_equal(regions, labels)
             assert (new_markers > 0).sum() == N
 
+    def test_flood_watershed_matches_skimage(self) -> None:
+        from porespy.filters._snows import _flood_watershed
+        rng = np.random.default_rng(1)
+        for shape in [(80,), (90, 100), (40, 45, 50)]:
+            im = rng.random(shape) > 0.35
+            if len(shape) > 1:
+                im = spim.binary_opening(im)
+            for dtype in [np.float32, np.float64, np.int16]:
+                # The integer dt has many ties between voxels of different basins
+                dt = (spim.distance_transform_edt(im) * 3).astype(dtype)
+                # Marker voxels of distinct values: skimage only differs in
+                # the order of markers of equal value
+                pore = np.flatnonzero(im)
+                _, first = np.unique(dt.flat[pore], return_index=True)
+                idx = rng.choice(pore[first], min(12, len(first)), replace=False)
+                markers = np.zeros(shape, dtype=np.int32)
+                markers.flat[idx] = rng.permutation(len(idx)) + 1
+                # Ignored, as in skimage
+                markers.flat[rng.choice(np.flatnonzero(~im), 3, replace=False)] = 99
+                ref = watershed(-dt.astype(np.float64), markers=markers, mask=im)
+                regions = _flood_watershed(dt, markers, im)
+                assert regions.dtype == markers.dtype
+                np.testing.assert_array_equal(regions, ref)
+
+    def test_flood_watershed_equal_valued_markers(self) -> None:
+        from porespy.filters._snows import _flood_watershed
+        # Two markers of equal value one voxel away from a shared voxel: the
+        # first in raster order claims it
+        im = np.ones((1, 7), dtype=bool)
+        dt = np.array([[1, 2, 1, 1, 1, 2, 1]], dtype=np.float32)
+        markers = np.array([[0, 1, 0, 0, 0, 2, 0]], dtype=np.int32)
+        regions = _flood_watershed(dt, markers, im)
+        np.testing.assert_array_equal(regions, [[1, 1, 1, 1, 2, 2, 2]])
+        # Voxels that no marker reaches stay 0
+        im[0, 3] = False
+        markers[0, 5] = 0
+        regions = _flood_watershed(dt, markers, im)
+        np.testing.assert_array_equal(regions, [[1, 1, 1, 0, 0, 0, 0]])
+        # No markers at all
+        regions = _flood_watershed(dt, np.zeros_like(markers), im)
+        assert not regions.any()
+
 if __name__ == "__main__":
     t = Snow2Test()
     self = t
